@@ -7,8 +7,8 @@ nav_order: 2
 
 ## The idea
 
-Translating a whole Mac would be slow. Most of the time in a Mac program is spent in Apple's libraries, and those have Intel versions.
-So only the program itself is translated, by [dynarmic](https://github.com/azahar-emu/dynarmic), and everything else runs natively.
+Translated code is slower than native code, so the less there is to translate, the better. Apple's libraries come in Intel versions,
+so only the program itself is translated, by [dynarmic](https://github.com/azahar-emu/dynarmic), and everything else runs natively.
 
 | Code | How it runs |
 | --- | --- |
