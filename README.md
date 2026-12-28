@@ -19,10 +19,11 @@ Early and experimental. As of 28 December 2026:
 
 | | |
 | --- | --- |
-| Works | ARM Roblox starts, draws with OpenGL, reaches its servers and shows its sign-in screen at 60 fps |
-| Longest run | 58 seconds, stopped by the test limit |
-| Test programs | 26 of 26 checks (C and Objective-C) and 19 of 19 checks (C++) |
-| Not tested | signing in, mouse and keyboard, sound, joining a game, longer runs |
+| Works | ARM Roblox starts, signs in, joins games and plays sound; mouse and keyboard work |
+| Speed | about 60 fps in a 9 minute game session on one PC (Core i5-12500, RTX 3060); joining a game still freezes for a moment |
+| Memory | about 1.2 GB on the home screen |
+| Test programs | 27 of 27 checks (C and Objective-C), 19 of 19 (C++) and 11 of 11 (graphics) |
+| Not tested | other PCs and graphics cards, other Mac programs |
 
 See [what does not work yet](docs/status.md).
 
@@ -49,10 +50,12 @@ More in [How it works](docs/how-it-works.md).
 | `src/arm/` | the bridge: running ARM code, and converting calls in both directions |
 | `src/mac/` | a small replacement for Apple's `libobjc-trampolines.dylib` |
 | `src/graphics/keyboard_layout.c` | describes the Windows keyboard to Mac programs |
+| `src/graphics/far_depth.c` | keeps full depth precision, so far surfaces do not flicker |
+| `src/graphics/depth_report.c` | logs how the program uses depth, for debugging |
 | `cxx/` | builds an ARM C++ library, because ARM and Intel Macs store C++ objects differently |
-| `hooks.patch` | the small changes mac-roblox-windows needs to call the layer |
+| `hooks.patch` | the changes mac-roblox-windows needs to call the layer, and speed fixes to it |
 | `translator/` | changes to [dynarmic](https://github.com/azahar-emu/dynarmic), which translates the ARM instructions |
-| `tests/arm/` | the two test programs |
+| `tests/arm/` | the test programs, and one for timings |
 | `tools/` | an instruction coverage checker, and a maker for the kernel data page |
 
 ## Building

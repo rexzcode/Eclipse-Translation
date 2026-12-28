@@ -18,5 +18,5 @@ programs and answers Mac system calls on Windows. No Roblox or Apple files are i
 - [Testing and debugging](testing.md)
 - [Status and limits](status.md)
 
-The first program it was built for is the ARM version of Roblox. It currently reaches its sign-in screen at 60 fps. Signing in and
-playing are not tested yet.
+The first program it was built for is the ARM version of Roblox. It signs in, joins games and has
+run at about 60 fps on the one PC it was tested on.

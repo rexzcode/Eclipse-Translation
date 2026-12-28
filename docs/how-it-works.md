@@ -34,8 +34,8 @@ links the program as usual. ARM code ranges are recorded with `arm_add_code` and
 
 ## ARM code calls Intel code
 
-When the translator is asked for an instruction outside the ARM ranges, the bridge gives it a made-up `svc` instruction. That stops the
-translator, and the bridge calls the Intel function at that address.
+When the translator is asked for an instruction outside the ARM ranges, the bridge gives it a made-up `svc` instruction. The
+bridge then calls the Intel function at that address, without leaving the translator.
 
 ## Converting arguments
 
@@ -50,6 +50,9 @@ structs of floats and functions like `printf` also follow different rules.
 A C function that takes or returns structs and is not on that list may get the wrong arguments. That is the first thing to suspect when a new
 program misbehaves.
 
+ARM Macs also pack small arguments on the stack, where Intel gives each 8 bytes. That only matters for functions with more than eight
+arguments, such as `glBlitFramebuffer`. Those are on the list too.
+
 ## Why there is an ARM C++ library
 
 `std::string` has a different layout on ARM and Intel Macs. An ARM program cannot use Apple's Intel C++ library, so `cxx/build.sh`
@@ -63,6 +66,18 @@ A few error types would still be shared with Apple's libraries by name. `keep_ty
 `src/mac/objc_trampolines.S` is a replacement. ARM compilers also leave out a mark that Intel code needs on blocks returning large structs,
 so the bridge adds it.
 
+## Translated code
+
+All threads share one copy of the translated code. It is only ever added to, so threads can find finished blocks without a lock.
+
+The blocks a program needed are listed in `translated-<program id>.bin` in the data folder. The next start translates them on spare
+processors, so starting does not wait for them. A new version of the program starts a new list.
+
+## Depth
+
+Roblox stores depth from 1 (near) to 0 (far) in 32-bit floats. Apple's OpenGL squeezes that into 0.5 to 1, and distant surfaces flicker.
+`far_depth.c` uses `glClipControl` to keep 0 to 1, and changes the shaders that undo Apple's range.
+
 ## Changes to the translator
 
 `translator/dynarmic.patch` adds:
@@ -70,5 +85,6 @@ so the bridge adds it.
 - atomic instructions: `CAS`, `CASP`, `SWP`, `LDADD` and relatives
 - ordered loads and stores: `LDAPR`, `LDAPUR`, `STLUR` and relatives
 - the `CNTVCT_EL0` clock register
+- one shared code cache for all threads, and translating ahead
 
 The added atomics only work when guest and host addresses are equal, as they are here.

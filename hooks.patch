@@ -1,5 +1,90 @@
+diff --git a/src/app/log.c b/src/app/log.c
+index e298b80..9733c2b 100644
+--- a/src/app/log.c
++++ b/src/app/log.c
+@@ -6,12 +6,48 @@ static FILE *g_log_file;
+ static CRITICAL_SECTION g_log_lock;
+ static int g_log_lock_ready;
+ 
++// Lines wait in memory and a thread of its own writes them, so no game thread ever waits for the disk.
++enum { LOG_BUFFER_SIZE = 1 << 20 };
++static char g_log_buffers[2][LOG_BUFFER_SIZE];
++static int g_log_buffer, g_log_used;
++static CRITICAL_SECTION g_log_file_lock;
++
++void flush_log(void) {
++    if (!g_log_file) {
++        return;
++    }
++    EnterCriticalSection(&g_log_file_lock);
++    EnterCriticalSection(&g_log_lock);
++    const char *lines = g_log_buffers[g_log_buffer];
++    int size = g_log_used;
++    g_log_buffer = !g_log_buffer;
++    g_log_used = 0;
++    LeaveCriticalSection(&g_log_lock);
++    if (size) {
++        fwrite(lines, 1, (size_t)size, g_log_file);
++        fflush(g_log_file);
++    }
++    LeaveCriticalSection(&g_log_file_lock);
++}
++
++static DWORD WINAPI log_thread(void *unused) {
++    (void)unused;
++    for (;;) {
++        Sleep(200);
++        flush_log();
++    }
++}
++
+ void open_log_file(const char *path) {
+     if (!g_log_lock_ready) {
+         InitializeCriticalSection(&g_log_lock);
+         g_log_lock_ready = 1;
+     }
++    InitializeCriticalSection(&g_log_file_lock);
+     g_log_file = fopen(path, "w");
++    if (g_log_file) {
++        CloseHandle(CreateThread(NULL, 0, log_thread, NULL, 0, NULL));
++    }
+ }
+ 
+ void write_log(int level, const char *format, ...) {
+@@ -34,10 +70,17 @@ void write_log(int level, const char *format, ...) {
+         fprintf(stderr, "[%s %5lu] %s\n", level_names[level], GetCurrentThreadId(), text);
+     }
+     if (g_log_file) {
+-        fprintf(g_log_file, "%llu [%s %5lu] %s\n", milliseconds, level_names[level], GetCurrentThreadId(), text);
+-        fflush(g_log_file);
++        int room = LOG_BUFFER_SIZE - g_log_used;
++        int size = snprintf(g_log_buffers[g_log_buffer] + g_log_used, (size_t)room, "%llu [%s %5lu] %s\n", milliseconds,
++                            level_names[level], GetCurrentThreadId(), text);
++        if (size > 0 && size < room) {
++            g_log_used += size;
++        }
+     }
+     LeaveCriticalSection(&g_log_lock);
++    if (level == LEVEL_ERROR) {
++        flush_log();
++    }
+ }
+ 
+ _Noreturn void stop_with_error(const char *format, ...) {
+diff --git a/src/app/main.c b/src/app/main.c
+index 4bd8130..ac8200e 100644
+--- a/src/app/main.c
++++ b/src/app/main.c
+@@ -263,6 +263,7 @@ static void start_mac_kernel(void) {
+     start_memory();
+     start_mach();
+     start_kernel();
++    cache_fix_allocator();
+     install_hooks();
+ }
+ 
 diff --git a/src/graphics/game_window.c b/src/graphics/game_window.c
-index 4a0342b..cf1837c 100644
+index 4a0342b..f79639a 100644
 --- a/src/graphics/game_window.c
 +++ b/src/graphics/game_window.c
 @@ -144,7 +144,7 @@ static uint64_t read_modifier_keys(void) {
@@ -11,6 +96,75 @@ index 4a0342b..cf1837c 100644
      static const uint8_t letters[26] = {0,  11, 8,  2,  14, 3, 5,  4,  34, 38, 40, 37, 46,
                                          45, 31, 35, 12, 15, 1, 17, 32, 9,  13, 7,  16, 6};
      static const uint8_t digits[10] = {29, 18, 19, 20, 21, 23, 22, 26, 28, 25};
+@@ -443,7 +443,7 @@ static void remember_mouse_event(Input *input) {
+     g_event_delta_x = input->delta_x;
+     g_event_delta_y = input->delta_y;
+     g_event_button = get_button_number(input->type);
+-    if (g_log_clicks && input->type != EVENT_MOVED) {
++    if (g_log_clicks && !is_pointer_movement(input->type)) {
+         LOG_INFO("input: type %d at %d,%d clicks %d delta %.0f,%.0f, pointer now %d,%d, locked %d key %d active %d",
+                  input->type, input->x, input->y, input->clicks, input->delta_x, input->delta_y, g_pointer_x,
+                  g_pointer_y, g_pointer_locked, is_key_window(), is_app_active());
+@@ -1152,6 +1152,17 @@ static MAC void hook_gl_compile_shader(GLuint object) {
+ 
+     static int upgrade;
+     GLint ok = 0, length = 0;
++    getiv(object, GL_SHADER_SOURCE_LENGTH, &length);
++    if (length > 0) {
++        char *text = malloc((size_t)length + 1);
++        getsrc(object, length, NULL, text);
++        text[length] = 0;
++        if (fix_shader_depth(text)) {
++            const char *part = text;
++            setsrc(object, 1, &part, NULL);
++        }
++        free(text);
++    }
+     if (!upgrade) {
+         comp(object);
+         getiv(object, GL_COMPILE_STATUS, &ok);
+@@ -1296,7 +1307,7 @@ typedef struct GlContext {
+     int interval;
+     CRITICAL_SECTION lock;
+     uint32_t connection_id, window_id, surface_id;
+-    int dirty;
++    int dirty, has_far_depth;
+ } GlContext;
+ 
+ static int64_t g_video_memory;
+@@ -1355,6 +1366,8 @@ static void load_windows_opengl(void) {
+         install_texture_filter((void **)g_gl_functions, find_gl_function);
+         install_picture_hooks((void **)g_gl_functions, find_gl_function);
+         install_texture_hooks((void **)g_gl_functions, find_gl_function);
++        load_far_depth();
++        install_depth_report((void **)g_gl_functions, find_gl_function);
+         LOG_INFO("gl: %d of %d functions available", count, GL_FUNCTION_COUNT);
+         wglMakeCurrent(0, 0);
+         wglDeleteContext(gl_handle);
+@@ -1605,6 +1618,10 @@ static MAC int hook_set_current_context(GlContext *context) {
+         return 10009;
+     }
+     TlsSetValue(g_context_slot, context);
++    if (context && !context->has_far_depth) {
++        context->has_far_depth = 1;
++        use_far_depth();
++    }
+     if (context && real_swap_interval) {
+         real_swap_interval(context->interval);
+     }
+@@ -1777,6 +1794,12 @@ static MAC int hook_flush_drawable(GlContext *context) {
+     if (milliseconds > worst) {
+         worst = milliseconds;
+     }
++    if (milliseconds > 60 && count > 1) {
++        extern volatile LONG64 g_slow_frame_end;
++        extern volatile LONG g_slow_frame_time;
++        g_slow_frame_time = (LONG)milliseconds;
++        g_slow_frame_end = (LONG64)GetTickCount64();
++    }
+     if (milliseconds > 200 && count > 1) {
+         LOG_INFO("speed: a %.0f ms stall", milliseconds);
+     }
 diff --git a/src/graphics/sharp_pictures.c b/src/graphics/sharp_pictures.c
 index afd5d65..9730349 100644
 --- a/src/graphics/sharp_pictures.c
@@ -33,7 +187,7 @@ index afd5d65..9730349 100644
      CoInitializeEx(NULL, COINIT_MULTITHREADED);
      if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
 diff --git a/src/include/common.h b/src/include/common.h
-index 27765da..a683ab2 100644
+index 27765da..defbf48 100644
 --- a/src/include/common.h
 +++ b/src/include/common.h
 @@ -9,6 +9,14 @@
@@ -51,8 +205,52 @@ index 27765da..a683ab2 100644
  typedef MAC uint64_t (*MacFunction0)(void);
  typedef MAC uint64_t (*MacFunction1)(uint64_t);
  typedef MAC uint64_t (*MacFunction2)(uint64_t, uint64_t);
+@@ -21,6 +29,8 @@ enum { LEVEL_ERROR = 0, LEVEL_WARNING = 1, LEVEL_INFO = 2, LEVEL_TRACE = 3 };
+ 
+ extern int g_log_level, g_quiet;
+ void open_log_file(const char *path);
++void flush_log(void);
++#define ExitProcess(code) (flush_log(), (ExitProcess)(code))
+ void write_log(int level, const char *format, ...) __attribute__((format(printf, 2, 3)));
+ #define LOG_ERROR(...) write_log(LEVEL_ERROR, __VA_ARGS__)
+ #define LOG_WARNING(...) write_log(LEVEL_WARNING, __VA_ARGS__)
+@@ -138,6 +148,7 @@ extern int64_t g_cache_offset;
+ extern uint64_t g_cache_size;
+ void map_shared_cache(const char *main_path);
+ void cache_apply_patches(const char *patch_file);
++void cache_fix_allocator(void);
+ MacImage *cache_image_by_path(const char *path);
+ MacImage *cache_image_by_index(int index);
+ int cache_image_count(void);
+diff --git a/src/include/functions.h b/src/include/functions.h
+index 448a6cc..95e7f78 100644
+--- a/src/include/functions.h
++++ b/src/include/functions.h
+@@ -14,6 +14,10 @@ unsigned gpu_memory_mb(void);
+ void install_picture_hooks(void **functions, int (*find_function)(const char *));
+ 
+ void install_texture_filter(void **functions, int (*find_function)(const char *));
++void load_far_depth(void);
++void use_far_depth(void);
++int fix_shader_depth(char *source);
++void install_depth_report(void **functions, int (*find_function)(const char *));
+ 
+ void install_texture_hooks(void **functions, int (*find_function)(const char *));
+ 
+diff --git a/src/include/kernel.h b/src/include/kernel.h
+index 060d7fd..2efb09c 100644
+--- a/src/include/kernel.h
++++ b/src/include/kernel.h
+@@ -129,6 +129,7 @@ uint64_t vm_map(uint64_t addr, uint64_t length, int protection, int fixed, int o
+ int vm_unmap(uint64_t address, uint64_t length);
+ int vm_protect(uint64_t address, uint64_t length, int protection);
+ int vm_is_mapped(uint64_t address);
++void vm_forget(uint64_t address, uint64_t length);
+ int vm_is_mac_memory(uint64_t address);
+ void vm_pin(uint64_t address, uint64_t length);
+ void vm_describe(uint64_t address);
 diff --git a/src/kernel/bsd_calls.c b/src/kernel/bsd_calls.c
-index 6eb38bc..7056bc7 100644
+index 6eb38bc..979dfed 100644
 --- a/src/kernel/bsd_calls.c
 +++ b/src/kernel/bsd_calls.c
 @@ -308,8 +308,13 @@ static int64_t mac_read(int fd, void *buffer, uint64_t length, int64_t offset) {
@@ -84,6 +282,70 @@ index 6eb38bc..7056bc7 100644
                      patch_kernel_calls((uint8_t *)value, done, entry->mac_path);
                  }
                  if ((protection & 7) != 3) {
+@@ -1499,6 +1508,9 @@ int64_t handle_bsd_syscall(int number, SyscallArgs *args) {
+         case 74:
+             return vm_protect(address_inout[0], address_inout[1], (int)address_inout[2]);
+         case 75:
++            if (address_inout[2] == 5 || address_inout[2] == 7) {  // MADV_FREE, MADV_FREE_REUSABLE
++                vm_forget(address_inout[0], address_inout[1]);
++            }
+             return 0;
+         case 78: {
+             uint64_t pages = (address_inout[1] + GUEST_PAGE - 1) / GUEST_PAGE;
+diff --git a/src/kernel/memory.c b/src/kernel/memory.c
+index cd30645..762546d 100644
+--- a/src/kernel/memory.c
++++ b/src/kernel/memory.c
+@@ -339,6 +339,22 @@ int vm_unmap(uint64_t address, uint64_t length) {
+     return 0;
+ }
+ 
++// The program does not need what is in this memory any more, but may use it again. Small pieces are not worth the call.
++void vm_forget(uint64_t address, uint64_t length) {
++    uint64_t end_address = PAGE_START(address + length);
++    address = PAGE_ROUND_UP(address);
++    if (end_address < address + 0x20000 || !is_in_arena(address, end_address - address)) {
++        return;
++    }
++    AcquireSRWLockShared(&g_memory_lock);
++    size_t i = find_range_index(address);
++    if (i < g_range_count && g_ranges[i].start <= address && g_ranges[i].end >= end_address &&
++        g_ranges[i].protection == 3) {
++        DiscardVirtualMemory((void *)address, end_address - address);
++    }
++    ReleaseSRWLockShared(&g_memory_lock);
++}
++
+ int vm_protect(uint64_t address, uint64_t length, int protection) {
+     uint64_t end_address = PAGE_ROUND_UP(address + length);
+     address = PAGE_START(address);
+@@ -347,13 +363,25 @@ int vm_protect(uint64_t address, uint64_t length, int protection) {
+     if (is_in_arena(address, end_address - address)) {
+         split_range(address);
+         split_range(end_address);
+-        for (size_t i = find_range_index(address); i < g_range_count && g_ranges[i].end <= end_address; i++) {
++        size_t first = find_range_index(address), last = first;
++        for (size_t i = first; i < g_range_count && g_ranges[i].end <= end_address; i++) {
++            last = i;
+             g_ranges[i].protection = protection;
+             if (protection && end_address - address <= EAGER_LIMIT) {
+                 VirtualAlloc((void *)g_ranges[i].start, g_ranges[i].end - g_ranges[i].start, MEM_COMMIT,
+                              windows_protection(protection));
+             }
+         }
++        for (size_t i = last + 1; i-- > (first ? first - 1 : 0);) {
++            merge_range(i);
++        }
++        // Nearly always every page has memory and one call is enough. Asking about each piece, as below, gets very slow
++        // when there is a lot of memory in use.
++        DWORD old_protection;
++        if (VirtualProtect((void *)address, end_address - address, windows_protection(protection), &old_protection)) {
++            ReleaseSRWLockExclusive(&g_memory_lock);
++            return 0;
++        }
+     }
+     for (uint64_t page_address = address; page_address < end_address;) {
+         MEMORY_BASIC_INFORMATION region_info;
 diff --git a/src/kernel/syscalls.c b/src/kernel/syscalls.c
 index 65c545c..48209a0 100644
 --- a/src/kernel/syscalls.c
@@ -151,6 +413,142 @@ index 201490a..47fa872 100644
      if (mach_header->magic != MH_MAGIC_64 || mach_header->cputype != GUEST_CPU) {
          stop_with_error("%s is not an x86_64 Mach-O", mac_path);
      }
+diff --git a/src/loader/shared_cache.c b/src/loader/shared_cache.c
+index 4153dd4..0d62e89 100644
+--- a/src/loader/shared_cache.c
++++ b/src/loader/shared_cache.c
+@@ -658,6 +658,93 @@ static int patch_cpu_number(uint8_t *bytes) {
+     return 0;
+ }
+ 
++// Apple's memory allocator picks a pool by processor, and reads the processor number with sidt. Windows does not let
++// programs run sidt: it steps in, which takes about 400 ns, and gives the same answer on every processor, so all threads
++// end up waiting for one pool. This replaces the read, whichever registers it uses, and returns how many it found.
++static int patch_allocator_cpu_number(uint8_t *start, uint8_t *end) {
++    int count = 0;
++    for (uint8_t *bytes = start; bytes + 32 < end; bytes++) {
++        if (bytes[0] != 0x0F || bytes[1] != 0x01) {
++            continue;
++        }
++        int length, copied = 0, slot_length;  // sidt, the instruction after it that has to move along, the address
++        const uint8_t *slot;
++        if (bytes[2] == 0x4D) {  // [rbp + 8 bits]
++            length = 4, slot = bytes + 3, slot_length = 1;
++            const uint8_t *next = bytes + 4;
++            if ((next[0] == 0x8B || next[0] == 0x8A) && (next[1] & 0xC7) == 0x45 && next[2] == *slot) {
++                copied = 3;
++            } else if (next[0] == 0x0F && next[1] == 0xB6 && (next[2] & 0xC7) == 0x45 && next[3] == *slot) {
++                copied = 4;
++            } else {
++                continue;
++            }
++        } else if (bytes[2] == 0x4C && bytes[3] == 0x24) {  // [rsp + 8 bits]
++            length = 5, slot = bytes + 4, slot_length = 1;
++            const uint8_t *next = bytes + 5;
++            if (!(next[0] == 0xB9 && next[1] == 0xFF && next[2] == 0x0F && next[5] == 0x23 && next[6] == 0x4C &&
++                  next[7] == 0x24 && next[8] == *slot)) {
++                continue;
++            }
++        } else if (bytes[2] == 0x8D) {  // [rbp + 32 bits]
++            length = 7, slot = bytes + 3, slot_length = 4;
++            const uint8_t *next = bytes + 7;
++            if (!((next[0] == 0x8A && (next[1] & 0xC7) == 0x85 && !memcmp(next + 2, slot, 4)) ||
++                  (next[0] == 0x0F && next[1] == 0xB6 && (next[2] & 0xC7) == 0x85 && !memcmp(next + 3, slot, 4)))) {
++                continue;
++            }
++        } else {
++            continue;
++        }
++        uint8_t *code = allocate_trampoline((uint64_t)bytes);
++        for (int parts = 1; parts < 4;) {
++            uint8_t *more = allocate_trampoline((uint64_t)bytes);
++            if (more == code + parts * 16) {
++                parts++;
++            } else {
++                code = more;
++                parts = 1;
++            }
++        }
++        static const uint8_t save[] = {0x48, 0x8D, 0xA4, 0x24, 0x00, 0xFF, 0xFF, 0xFF, 0x50};  // step over the red zone
++        static const uint8_t rdpid[] = {0xF3, 0x0F, 0xC7, 0xF8};
++        static const uint8_t segment_limit[] = {0x9C, 0xB8, 0x53, 0, 0, 0, 0x0F, 0x03, 0xC0, 0xC1, 0xE8, 14, 0x9D};
++        static const uint8_t restore[] = {0x58, 0x48, 0x8D, 0xA4, 0x24, 0x00, 0x01, 0x00, 0x00};
++        int k = 0;
++        int32_t distance;
++#define ADD(data, size) (memcpy(code + k, data, size), k += (size))
++        ADD(save, sizeof save);
++        if (cpu_has_rdpid()) {
++            ADD(rdpid, sizeof rdpid);
++        } else {
++            ADD(segment_limit, sizeof segment_limit);
++        }
++        if (slot_length == 4) {
++            ADD("\x48\x89\x85", 3);
++            ADD(slot, 4);
++        } else if (length == 4) {
++            ADD("\x48\x89\x45", 3);
++            ADD(slot, 1);
++        } else {
++            distance = (int8_t)*slot + 0x108;
++            ADD("\x48\x89\x84\x24", 4);
++            ADD(&distance, 4);
++        }
++        ADD(restore, sizeof restore);
++        ADD(bytes + length, copied);
++        ADD("\xE9", 1);
++        distance = (int32_t)(bytes + length + copied - (code + k + 4));
++        ADD(&distance, 4);
++#undef ADD
++        distance = (int32_t)(code - (bytes + 5));
++        memset(bytes, 0x90, length + copied);
++        bytes[0] = 0xE9;
++        memcpy(bytes + 1, &distance, 4);
++        count++;
++    }
++    return count;
++}
++
+ struct PatchRecord {
+     uint64_t addr;
+     uint8_t kind, pad[7];
+@@ -666,6 +753,7 @@ struct PatchRecord {
+ static void apply_patch(const struct PatchRecord *r, long *cnt);
+ static void load_gap_list(void);
+ static int find_gap(uint64_t unslid);
++static int have_gaps(void);
+ static struct PatchRecord *g_patches;
+ static long g_patch_count;
+ 
+@@ -717,6 +805,18 @@ void cache_apply_patches(const char *patch_file) {
+              counts[2], counts[3], counts[0]);
+ }
+ 
++// Needs the library list, which can only be read once memory faults are handled.
++void cache_fix_allocator(void) {
++    if (!have_gaps() && !getenv("ROBLOX_NO_ALLOCATOR_FIX")) {
++        MacImage *allocator = cache_image_by_path("/usr/lib/system/libsystem_malloc.dylib");
++        uint8_t *text = allocator ? allocator->header + 32 : NULL;  // the first load command describes __TEXT
++        if (text && *(uint32_t *)text == 0x19 && !strcmp((char *)text + 8, "__TEXT")) {
++            LOG_INFO("memory allocator: %d more cpu-number reads replaced",
++                     patch_allocator_cpu_number(allocator->header, allocator->header + *(uint64_t *)(text + 32)));
++        }
++    }
++}
++
+ int is_cache_syscall(uint64_t rip) {
+     size_t low = 0, high = g_syscall_address_count;
+     while (low < high) {
+@@ -744,6 +844,10 @@ static HANDLE g_full_cache_files[16];
+ static SRWLOCK g_gap_lock = SRWLOCK_INIT;
+ static volatile LONG g_gaps_filled;
+ 
++static int have_gaps(void) {
++    return g_gap_count > 0;
++}
++
+ static int find_gap(uint64_t unslid) {
+     int low = 0, high = g_gap_count;
+     while (low < high) {
 diff --git a/src/loader/start_dyld.c b/src/loader/start_dyld.c
 index 5fe06f3..5a032e4 100644
 --- a/src/loader/start_dyld.c

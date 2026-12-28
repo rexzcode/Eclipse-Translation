@@ -2,6 +2,7 @@
 // ARM code is never executable, so every jump from Intel code into it faults and lands in arm_entry.
 // ARM code that jumps to anything else leaves the translator and calls the Intel function directly.
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <memory>
@@ -21,6 +22,11 @@ void *get_thread_data(void);
 }
 
 using namespace Dynarmic;
+namespace Dynarmic::A64 {
+extern std::atomic<u64> g_translate_time, g_translate_blocks, g_translate_bytes;
+bool TranslateAhead(u64 location);
+std::vector<u64> NeededBlocks(size_t from);
+}
 
 struct Regs { u64 gp[6]; Vec fp[8]; };
 static_assert(offsetof(Regs, fp) == 0x30);
@@ -153,9 +159,9 @@ static AddressMap<Selector *> g_selectors(1 << 16);
 static u64 g_layout_key, g_languages_key, g_data_create, g_cf_retain, g_string_create, g_array_create, g_array_callbacks, g_tlv_get, g_get_class, g_get_method, g_get_types, g_get_superclass, g_msg_send, g_msg_send_stret, g_super2, g_super2_stret, g_register_name, g_sel_utf8, g_dlopen, g_dlsym;
 alignas(16) static u8 g_return_spot[16];
 static ExclusiveMonitor *g_monitor;
-static DWORD g_thread_slot;
+static DWORD g_thread_slot, g_fast_slot;  // the first one tells when a thread ends, the second one is quick to read
 static std::atomic<int> g_ids;
-static bool g_trace;
+static bool g_trace, g_stats;
 
 template <class... A> static u64 call_mac(u64 function, A... a) {
     Regs r{};
@@ -188,37 +194,8 @@ static std::vector<bool> format_arguments(const char *text) {
     return kinds;
 }
 
-class ArmThread final : public A64::UserCallbacks {
-  public:
-    std::unique_ptr<A64::Jit> jit;
-    u8 *stack;
-    u32 svc = 0;
-    int depth = 0;
-    u64 last_call = 0, tls = 0, go = 0;
-
-    ArmThread() {
-        int id = g_ids++;
-        stack = (u8 *)VirtualAlloc(nullptr, ARM_STACK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        A64::UserConfig c;
-        c.callbacks = this;
-        c.processor_id = id & 255;
-        c.global_monitor = g_monitor;
-        c.tpidrro_el0 = &tls;
-        c.tpidr_el0 = &tls;
-        c.code_cache_size = id ? 32 << 20 : 128 << 20;
-        c.enable_cycle_counting = false;
-        c.fastmem_pointer = 0;
-        c.fastmem_address_space_bits = 64;
-        c.fastmem_exclusive_access = true;
-        c.wall_clock_cntpct = true;
-        c.cntfrq_el0 = 1000000000;  // the clock register counts nanoseconds, like mach_absolute_time here
-        c.unsafe_optimizations = true;
-        c.optimizations = all_safe_optimizations | OptimizationFlag::Unsafe_InaccurateNaN | OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
-        jit = std::make_unique<A64::Jit>(c);
-        if (!stack) stop_with_error("no memory for an ARM stack");
-        jit->SetSP((u64)stack + ARM_STACK - 512);
-    }
-
+// All threads run the same translated code, so what it calls has to find the thread by itself.
+struct Callbacks final : A64::UserCallbacks {
     std::optional<u32> MemoryReadCode(u64 a) override {
         if (is_arm_code(a)) return *(u32 *)a;
         return 0xD4000001 | (a == (u64)g_return_spot ? SVC_RETURN : SVC_CALL) << 5;
@@ -234,27 +211,83 @@ class ArmThread final : public A64::UserCallbacks {
     void AddTicks(u64) override {}
     u64 GetTicksRemaining() override { return ~0ull; }
     u64 GetCNTPCT() override { return mach_time_now(); }
-    void CallSVC(u32 n) override { svc = n; jit->HaltExecution(HaltReason::UserDefined1); }
-    void ExceptionRaised(u64 pc, A64::Exception kind) override {
-        report("stopped", pc);
-        LOG_ERROR("arm: exception %d, instruction %08x", (int)kind, is_arm_code(pc) ? *(u32 *)pc : 0);
-        ExitProcess(134);
+    void CallSVC(u32 n) override;
+    void ExceptionRaised(u64 pc, A64::Exception kind) override;
+    void InterpreterFallback(u64 pc, size_t) override;
+};
+static Callbacks g_callbacks;
+
+class ArmThread final {
+  public:
+    std::unique_ptr<A64::Jit> jit;
+    A64::Jit::Registers raw;
+    u8 *stack;
+    bool returning = false;
+    int depth = 0;
+    u64 last_call = 0, tls = 0, go = 0;
+    u64 origin = 0;  // the first function it ran, to give a new thread of the same kind its translations back
+    u64 call_count = 0, run_count = 0;
+    std::unique_ptr<std::unordered_map<u64, u64>> call_counts;
+    HANDLE thread = nullptr;
+    int id;
+
+    explicit ArmThread(int number) : id(number) {
+        stack = (u8 *)VirtualAlloc(nullptr, ARM_STACK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        A64::UserConfig c;
+        c.callbacks = &g_callbacks;
+        c.processor_id = 0;
+        c.global_monitor = g_monitor;
+        c.tpidrro_el0 = &tls;
+        c.tpidr_el0 = &tls;
+        c.code_cache_size = 1 << 30;  // reserved, used as needed
+        c.enable_cycle_counting = false;
+        c.fastmem_pointer = 0;
+        c.fastmem_address_space_bits = 64;
+        c.fastmem_exclusive_access = true;
+        c.recompile_on_fastmem_failure = false;
+        c.recompile_on_exclusive_fastmem_failure = false;
+        c.wall_clock_cntpct = true;
+        c.cntfrq_el0 = 1000000000;  // the clock register counts nanoseconds, like mach_absolute_time here
+        c.unsafe_optimizations = true;
+        c.optimizations = all_safe_optimizations | OptimizationFlag::Unsafe_InaccurateNaN | OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+        jit = std::make_unique<A64::Jit>(c);
+        raw = jit->Raw();
+        if (!stack) stop_with_error("no memory for an ARM stack");
+        reset();
     }
-    void InterpreterFallback(u64 pc, size_t) override {
-        report("instruction the translator does not know", pc);
-        LOG_ERROR("arm: instruction %08x", *(u32 *)pc);
-        ExitProcess(134);
+    ~ArmThread() { VirtualFree(stack, 0, MEM_RELEASE); }
+    void reset() {
+        returning = false;
+        depth = 0;
+        go = last_call = 0;
+        jit->ClearHalt((HaltReason)~0u);
+        jit->ClearExclusiveState();
+        jit->SetFpcr(0);
+        jit->SetPstate(0);
+        *raw.sp = (u64)stack + ARM_STACK - 512;
     }
 
-    u64 x(int i) const { return jit->GetRegister(i); }
-    void x(int i, u64 v) { jit->SetRegister(i, v); }
+    // Runs inside translated code, which reads its registers again afterwards.
+    void on_svc(u32 n) {
+        if (n == SVC_RETURN) {
+            returning = true;
+            jit->HaltExecution(HaltReason::UserDefined1);
+            return;
+        }
+        intel_call(*raw.pc - 4);
+        *raw.pc = go ? go : x(30);
+        go = 0;
+    }
+
+    u64 x(int i) const { return raw.x[i]; }
+    void x(int i, u64 v) { raw.x[i] = v; }
 
     void report(const char *why, u64 pc) {
         char text[512];
         LOG_ERROR("arm: %s at %s", why, describe_address(pc, text, sizeof text));
         for (int i = 0; i < 28; i += 4)
             LOG_ERROR("arm: x%-2d %016llx %016llx %016llx %016llx", i, (unsigned long long)x(i), (unsigned long long)x(i + 1), (unsigned long long)x(i + 2), (unsigned long long)x(i + 3));
-        LOG_ERROR("arm: sp %016llx, last Intel call %s", (unsigned long long)jit->GetSP(), describe_address(last_call, text, sizeof text));
+        LOG_ERROR("arm: sp %016llx, last Intel call %s", (unsigned long long)(*raw.sp), describe_address(last_call, text, sizeof text));
         LOG_ERROR("arm:   from %s", describe_address(x(30), text, sizeof text));
         u64 frame = x(29);
         for (int i = 0; i < 24 && frame >= (u64)stack && frame + 16 <= (u64)stack + ARM_STACK && !(frame & 7); i++) {
@@ -270,10 +303,10 @@ class ArmThread final : public A64::UserCallbacks {
         Regs r;
         u64 words[10];
         for (int i = 0; i < 6; i++) r.gp[i] = x(i);
-        for (int i = 0; i < 8; i++) r.fp[i] = jit->GetVector(i);
+        for (int i = 0; i < 8; i++) r.fp[i] = raw.v[i];
         words[0] = x(6);
         words[1] = x(7);
-        memcpy(words + 2, (void *)jit->GetSP(), 64);
+        memcpy(words + 2, (void *)(*raw.sp), 64);
         invoke_intel(target, &r, words, 10);
         x(0, r.gp[0]);
         x(1, r.gp[1]);
@@ -283,8 +316,8 @@ class ArmThread final : public A64::UserCallbacks {
     ArmSide arm_arguments() {
         ArmSide a;
         for (int i = 0; i < 9; i++) a.x[i] = x(i);
-        for (int i = 0; i < 8; i++) a.v[i] = jit->GetVector(i);
-        a.stack = (u8 *)jit->GetSP();
+        for (int i = 0; i < 8; i++) a.v[i] = raw.v[i];
+        a.stack = (u8 *)(*raw.sp);
         return a;
     }
     static bool in_memory(const Type &t) { return t.is_struct && t.size > 16; }
@@ -366,7 +399,7 @@ class ArmThread final : public A64::UserCallbacks {
     }
     // Mac ARM keeps "..." values in 8-byte stack slots, which is exactly the overflow area of an Intel va_list.
     struct IntelList { u32 gp, fp; u64 overflow, save; };
-    void do_variadic(const Special &s) { list_call(s, jit->GetSP()); }
+    void do_variadic(const Special &s) { list_call(s, (*raw.sp)); }
     void do_list(const Special &s) { list_call(s, x(s.index)); }
     // long double is a plain double on ARM Macs, so "%Lf" has to become "%lf" for Intel code.
     template <class C> static bool shorten_doubles(const C *text, std::basic_string<C> &copy) {
@@ -396,18 +429,29 @@ class ArmThread final : public A64::UserCallbacks {
         x(0, r.gp[0]);
     }
     void do_optional_arguments(const Special &s) {  // open, fcntl, ioctl: the "..." is one or two words
-        u64 *slots = (u64 *)jit->GetSP();
+        u64 *slots = (u64 *)(*raw.sp);
         x(s.index, slots[0]);
         x(s.index + 1, slots[1]);
         plain_call(s.target);
     }
     void do_sincosf(const Special &s) {
         plain_call(s.target);
-        u64 pair = jit->GetVector(0)[0];
+        u64 pair = raw.v[0][0];
         jit->SetVector(0, {pair & 0xFFFFFFFF, 0});
         jit->SetVector(1, {pair >> 32, 0});
     }
-    void do_icache(const Special &) { jit->InvalidateCacheRange(x(0), x(1)); }
+    // Small functions that are called so often that going through Apple's version costs more than the work itself.
+    void do_getspecific(const Special &) { u64 key = x(0); x(0, key < 768 ? ((u64 *)tls)[key] : 0); }
+    void do_memmove(const Special &) { memmove((void *)x(0), (void *)x(1), x(2)); }
+    void do_memset(const Special &) { memset((void *)x(0), (int)x(1), x(2)); }
+    void do_bzero(const Special &) { memset((void *)x(0), 0, x(1)); }
+    void do_memcmp(const Special &) { x(0, (u32)memcmp((void *)x(0), (void *)x(1), x(2))); }
+    void do_strlen(const Special &) { x(0, strlen((char *)x(0))); }
+    void do_strcmp(const Special &) { x(0, (u32)strcmp((char *)x(0), (char *)x(1))); }
+    void do_time(const Special &) { x(0, mach_time_now()); }
+    void do_icache(const Special &) {
+        if (is_arm_code(x(0))) LOG_WARNING("arm: code at %p changed while running, which is not supported", (void *)x(0));
+    }
     // Apple works out who is asking from the return address, which is the bridge here. RTLD_NEXT, RTLD_SELF and
     // RTLD_MAIN_ONLY therefore become a plain search, and RTLD_NEXT skips Roblox's own copy.
     void do_dlsym(const Special &s) {
@@ -454,8 +498,8 @@ class ArmThread final : public A64::UserCallbacks {
     void do_setjmp(const Special &) {
         u64 *b = (u64 *)x(0);
         for (int i = 0; i < 12; i++) b[i] = x(19 + i);
-        b[12] = jit->GetSP();
-        for (int i = 0; i < 8; i++) b[13 + i] = jit->GetVector(8 + i)[0];
+        b[12] = (*raw.sp);
+        for (int i = 0; i < 8; i++) b[13 + i] = raw.v[8 + i][0];
         b[21] = depth;
         x(0, 0);
     }
@@ -463,7 +507,7 @@ class ArmThread final : public A64::UserCallbacks {
         u64 *b = (u64 *)x(0), value = (u32)x(1);
         if ((int)b[21] != depth) stop_with_error("longjmp across Intel code is not supported yet");
         for (int i = 0; i < 12; i++) x(19 + i, b[i]);
-        jit->SetSP(b[12]);
+        *raw.sp = b[12];
         for (int i = 0; i < 8; i++) jit->SetVector(8 + i, {b[13 + i], 0});
         x(0, value ? value : 1);
     }
@@ -542,6 +586,8 @@ class ArmThread final : public A64::UserCallbacks {
             if (g_tlv_get || target < tlv_low || target >= tlv_high || at < 0x10000 || (at & 7) || !vm_is_mapped(at) || *(u64 *)at != target) return false;
             g_tlv_get = target;
         }
+        u64 block = ((u64 *)tls)[((u32 *)at)[2]];  // what Apple's getter does when the variables of this thread exist
+        if (block) { x(0, block + ((u32 *)at)[3]); return true; }
         Regs r{};
         r.gp[0] = at;
         invoke_intel(target, &r, nullptr, 0);
@@ -553,6 +599,8 @@ class ArmThread final : public A64::UserCallbacks {
     void intel_call(u64 target) {
         if (target < 0x10000) { report("jump to a bad address", target); ExitProcess(134); }
         last_call = target;
+        call_count++;
+        if (g_stats && call_counts) (*call_counts)[target]++;
         if (thread_local_address(target)) return;
         if (Special **s = g_special.find(target)) { (this->*(*s)->handler)(**s); return; }
         if (g_trace) { char text[256]; LOG_INFO("arm: call %s", describe_address(target, text, sizeof text)); }
@@ -579,8 +627,9 @@ class ArmThread final : public A64::UserCallbacks {
 
     void run(u64 target, Regs *r, const u64 *intel_stack) {
         Signature *s = find_arm_signature(target, r);
+        run_count++;
         // The bridge may be in the middle of reading ARM arguments when this runs, so every register comes back.
-        u64 pc = jit->GetPC(), sp = jit->GetSP();
+        u64 pc = (*raw.pc), sp = (*raw.sp);
         auto saved = jit->GetRegisters();
         auto saved_v = jit->GetVectors();
         if (sp < (u64)stack + 0x10000) stop_with_error("the ARM stack is full");
@@ -606,32 +655,24 @@ class ArmThread final : public A64::UserCallbacks {
             for (int i = 0; i < 8; i++) jit->SetVector(i, to.v[i]);
         }
         tls = (u64)get_thread_data();  // Mac ARM code finds its thread data here, laid out as on Intel
-        jit->SetSP(low);
+        *raw.sp = low;
         x(29, 0);
         x(30, (u64)g_return_spot);
-        jit->SetPC(target);
+        *raw.pc = target;
         depth++;
-        for (;;) {
-            jit->Run();
-            jit->ClearHalt(HaltReason::UserDefined1);
-            u32 n = svc;
-            svc = 0;
-            if (n == SVC_RETURN) break;
-            if (n != SVC_CALL) { report("the translator stopped", jit->GetPC()); ExitProcess(134); }
-            intel_call(jit->GetPC() - 4);
-            jit->SetPC(go ? go : x(30));
-            go = 0;
-        }
+        jit->Run();
+        if (!returning) { report("the translator stopped", (*raw.pc)); ExitProcess(134); }
+        returning = false;
         depth--;
         r->gp[0] = x(0);
         r->gp[1] = x(1);
-        r->fp[0] = jit->GetVector(0);
-        r->fp[1] = jit->GetVector(1);
+        r->fp[0] = raw.v[0];
+        r->fp[1] = raw.v[1];
         if (s && s->result.is_struct && s->result.size) {
             const Type &t = s->result;
             u8 bytes[32] = {};
             int n = t.float_group();
-            for (int i = 0; i < n; i++) { Vec v = jit->GetVector(i); memcpy(bytes + t.fields[i].offset, &v, t.fields[i].size); }
+            for (int i = 0; i < n; i++) { Vec v = raw.v[i]; memcpy(bytes + t.fields[i].offset, &v, t.fields[i].size); }
             if (!n && t.size <= 16) memcpy(bytes, r->gp, t.size);
             if (result) { if (n) memcpy((void *)result, bytes, t.size); r->gp[0] = result; }
             else {
@@ -645,19 +686,208 @@ class ArmThread final : public A64::UserCallbacks {
         }
         jit->SetRegisters(saved);
         jit->SetVectors(saved_v);
-        jit->SetPC(pc);
-        jit->SetSP(sp);
+        *raw.pc = pc;
+        *raw.sp = sp;
     }
 };
 u64 ArmThread::tlv_low, ArmThread::tlv_high;
 
-static ArmThread *this_thread() {
-    auto *t = (ArmThread *)TlsGetValue(g_thread_slot);
-    if (!t) TlsSetValue(g_thread_slot, t = new ArmThread);
-    return t;
+static ArmThread *current_thread() { return (ArmThread *)TlsGetValue(g_fast_slot); }
+void Callbacks::CallSVC(u32 n) { current_thread()->on_svc(n); }
+void Callbacks::ExceptionRaised(u64 pc, A64::Exception kind) {
+    // Hints from a thread that waits for a lock: wait a moment, and now and then let the thread holding it run.
+    if (kind >= A64::Exception::WaitForInterrupt && kind <= A64::Exception::Yield) {
+        static thread_local unsigned waits;
+        if (++waits % 64) {
+            YieldProcessor();
+        } else {
+            SwitchToThread();
+        }
+        return;
+    }
+    current_thread()->report("stopped", pc);
+    LOG_ERROR("arm: exception %d, instruction %08x", (int)kind, is_arm_code(pc) ? *(u32 *)pc : 0);
+    ExitProcess(134);
+}
+void Callbacks::InterpreterFallback(u64 pc, size_t) {
+    current_thread()->report("instruction the translator does not know", pc);
+    LOG_ERROR("arm: instruction %08x", *(u32 *)pc);
+    ExitProcess(134);
 }
 
-extern "C" MAC void run_arm(u64 target, Regs *r, const u64 *stack) { this_thread()->run(target, r, stack); }
+// An ended thread leaves its stack and tables to the next one.
+static std::mutex g_threads_lock;
+static std::vector<ArmThread *> g_idle_threads, g_busy_threads;
+static std::vector<int> g_free_ids;
+
+static ArmThread *this_thread(u64 target) {
+    auto *t = (ArmThread *)TlsGetValue(g_fast_slot);
+    if (t) return t;
+    int id = 0;
+    {
+        std::lock_guard<std::mutex> hold(g_threads_lock);
+        auto found = std::find_if(g_idle_threads.begin(), g_idle_threads.end(), [&](ArmThread *i) { return i->origin == target; });
+        if (found == g_idle_threads.end() && g_idle_threads.size() > 4) found = g_idle_threads.begin();
+        if (found != g_idle_threads.end()) {
+            t = *found;
+            g_idle_threads.erase(found);
+        } else if (!g_free_ids.empty()) {
+            id = g_free_ids.back();
+            g_free_ids.pop_back();
+        } else {
+            id = g_ids++;
+        }
+    }
+    if (t) t->reset(); else t = new ArmThread(id);
+    t->origin = target;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (g_stats && !t->id) t->call_counts = std::make_unique<std::unordered_map<u64, u64>>();
+    FlsSetValue(g_thread_slot, t);
+    TlsSetValue(g_fast_slot, t);
+    std::lock_guard<std::mutex> hold(g_threads_lock);
+    g_busy_threads.push_back(t);
+    return t;
+}
+static void WINAPI on_thread_end(void *data) {
+    auto *t = (ArmThread *)data, *extra = (ArmThread *)nullptr;
+    if (!t) return;
+    {
+        std::lock_guard<std::mutex> hold(g_threads_lock);
+        std::erase(g_busy_threads, t);
+        CloseHandle(t->thread);
+        t->thread = nullptr;
+        g_idle_threads.push_back(t);
+        if (g_idle_threads.size() > 12) {
+            extra = g_idle_threads.front();
+            g_idle_threads.erase(g_idle_threads.begin());
+            g_free_ids.push_back(extra->id);
+        }
+    }
+    delete extra;
+}
+
+extern "C" volatile LONG64 g_thread_data_repairs, g_page_faults, g_bsd_call_counts[600], g_mach_call_counts[128];
+// ROBLOX_ARM_STATS=1: every 5 seconds, what the main thread does and what crosses between ARM and Intel code.
+static const char *nearest_export(HMODULE module, u64 address) {
+    auto *base = (u8 *)module;
+    auto *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    auto *exports = (IMAGE_EXPORT_DIRECTORY *)(base + nt->OptionalHeader.DataDirectory[0].VirtualAddress);
+    const char *best = "?";
+    u32 low = 0, at = (u32)(address - (u64)base);
+    for (u32 i = 0; i < exports->NumberOfNames; i++) {
+        u32 f = ((u32 *)(base + exports->AddressOfFunctions))[((uint16_t *)(base + exports->AddressOfNameOrdinals))[i]];
+        if (f <= at && f > low) { low = f; best = (const char *)base + ((u32 *)(base + exports->AddressOfNames))[i]; }
+    }
+    return best;
+}
+extern "C" volatile LONG64 g_slow_frame_end;
+extern "C" volatile LONG g_slow_frame_time;
+volatile LONG64 g_slow_frame_end;
+volatile LONG g_slow_frame_time;
+static DWORD WINAPI report_stats(void *) {
+    std::vector<std::pair<LONG64, std::string>> recent(512);  // what the main thread did, for slow frames
+    size_t recent_next = 0;
+    LONG64 reported = 0;
+    u64 last_calls = 0, last_runs = 0, last_time = 0, last_blocks = 0;
+    std::unordered_map<u64, u64> before;
+    for (;;) {
+        std::unordered_map<std::string, int> places;
+        ArmThread *main = nullptr;
+        ULONGLONG until = GetTickCount64() + 5000;
+        int samples = 0;
+        while (GetTickCount64() < until) {
+            Sleep(10);
+            if (!main) {
+                std::lock_guard<std::mutex> hold(g_threads_lock);
+                for (auto *t : g_busy_threads) if (!t->id) main = t;
+                continue;
+            }
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_CONTROL;
+            if (SuspendThread(main->thread) == (DWORD)-1) continue;
+            bool ok = GetThreadContext(main->thread, &c);
+            ResumeThread(main->thread);
+            if (!ok) continue;
+            samples++;
+            HMODULE module = nullptr;
+            char text[512] = "translated ARM code";
+            MEMORY_BASIC_INFORMATION m{};
+            VirtualQuery((void *)c.Rip, &m, sizeof m);
+            if (GetModuleHandleExA(6, (char *)c.Rip, &module) && module) {
+                char path[MAX_PATH];
+                GetModuleFileNameA(module, path, sizeof path);
+                snprintf(text, sizeof text, "%s", strrchr(path, '\\') + 1);
+                if (!strcmp(text, "ntdll.dll")) {
+                    // Where the wait or call came from: the first address of this program on the stack.
+                    u64 words[600], from = 0;
+                    SIZE_T got = 0;
+                    ReadProcessMemory(GetCurrentProcess(), (void *)c.Rsp, words, sizeof words, &got);
+                    u64 low = (u64)GetModuleHandleA(nullptr), high = low + ((IMAGE_NT_HEADERS *)(low + ((IMAGE_DOS_HEADER *)low)->e_lfanew))->OptionalHeader.SizeOfCode;
+                    for (size_t i = 0; i < got / 8 && !from; i++) if (words[i] >= low + 0x1000 && words[i] < high) from = words[i] - low;
+                    snprintf(text, sizeof text, "ntdll.dll %s from RobloxArm.exe+%llx", nearest_export(module, c.Rip), (unsigned long long)from);
+                }
+                if (module == GetModuleHandleA(nullptr)) snprintf(text, sizeof text, "RobloxArm.exe+%llx", (unsigned long long)(c.Rip - (u64)module) & ~0xFFull);
+            } else if (c.Rip >= 0x7E0000000000 || (c.Rip >= 0x100000000 && c.Rip < 0x200000000)) {
+                describe_address(c.Rip, text, sizeof text);
+                if (char *plus = strchr(text, '+')) *plus = 0;
+            }
+            places[text]++;
+            recent[recent_next++ % recent.size()] = {(LONG64)GetTickCount64(), text};
+            if (LONG64 end = g_slow_frame_end; end != reported) {
+                reported = end;
+                LONG time = g_slow_frame_time;
+                std::unordered_map<std::string, int> during;
+                int count = 0;
+                for (auto &[at, place] : recent) if (at > end - time && at <= end) during[place]++, count++;
+                std::vector<std::pair<int, std::string>> order;
+                for (auto &[place, n] : during) order.push_back({n, place});
+                std::sort(order.rbegin(), order.rend());
+                std::string line;
+                for (size_t i = 0; i < order.size() && i < 4; i++) line += (i ? ", " : " ") + std::to_string(100 * order[i].first / count) + "% " + order[i].second;
+                LOG_INFO("arm stats: slow frame %ld ms:%s", time, line.c_str());
+            }
+        }
+        u64 calls = 0, runs = 0;
+        size_t busy, idle;
+        {
+            std::lock_guard<std::mutex> hold(g_threads_lock);
+            for (auto *list : {&g_busy_threads, &g_idle_threads}) for (auto *t : *list) { calls += t->call_count; runs += t->run_count; }
+            busy = g_busy_threads.size();
+            idle = g_idle_threads.size();
+        }
+        u64 time = A64::g_translate_time, blocks = A64::g_translate_blocks;
+        LOG_INFO("arm stats: %.0fk calls to Intel/s, %.1fk calls to ARM/s, %.0f blocks/s taking %.0f ms/s in all threads, %llu MB of translated code, %zu translators and %zu idle",
+                 (calls - last_calls) / 5e3, (runs - last_runs) / 5e3, (blocks - last_blocks) / 5.0, (time - last_time) / 5e6, (unsigned long long)(A64::g_translate_bytes.load() >> 20), busy, idle);
+        last_calls = calls, last_runs = runs, last_time = time, last_blocks = blocks;
+        static LONG64 old_calls[730];
+        std::vector<std::pair<LONG64, std::string>> system_calls;
+        for (int i = 0; i < 730; i++) {
+            LONG64 now = i < 600 ? g_bsd_call_counts[i] : i < 728 ? g_mach_call_counts[i - 600] : i == 728 ? g_thread_data_repairs : g_page_faults;
+            if (now != old_calls[i]) system_calls.push_back({now - old_calls[i], i < 600 ? "bsd" + std::to_string(i) : i < 728 ? "mach" + std::to_string(i - 600) : i == 728 ? "tsd repairs" : "page faults"});
+            old_calls[i] = now;
+        }
+        std::sort(system_calls.rbegin(), system_calls.rend());
+        std::string line;
+        for (size_t i = 0; i < system_calls.size() && i < 12; i++) line += " " + system_calls[i].second + "=" + std::to_string(system_calls[i].first / 5);
+        LOG_INFO("arm stats:   system calls per second:%s", line.c_str());
+        std::vector<std::pair<int, std::string>> order;
+        for (auto &[place, n] : places) order.push_back({n, place});
+        std::sort(order.rbegin(), order.rend());
+        for (size_t i = 0; i < order.size() && i < 14; i++) LOG_INFO("arm stats:   main thread %4.1f%% %s", 100.0 * order[i].first / samples, order[i].second.c_str());
+        if (main && main->call_counts) {
+            SuspendThread(main->thread);  // may hold a lock of the heap: nothing is allocated until it continues
+            static std::pair<u64, u64> copy[8192];
+            size_t n = 0;
+            for (auto &[target, count] : *main->call_counts) if (n < 8192) copy[n++] = {count, target};
+            ResumeThread(main->thread);
+            for (size_t i = 0; i < n; i++) { u64 old = before[copy[i].second]; before[copy[i].second] = copy[i].first; copy[i].first -= old; }
+            std::sort(copy, copy + n, std::greater<>());
+            for (size_t i = 0; i < n && i < 12; i++) { char text[512]; LOG_INFO("arm stats:   main thread calls %s %.1fk/s", describe_address(copy[i].second, text, sizeof text), copy[i].first / 5e3); }
+        }
+    }
+}
+
+extern "C" MAC void run_arm(u64 target, Regs *r, const u64 *stack) { this_thread(target)->run(target, r, stack); }
 
 extern "C" int arm_handle_fault(EXCEPTION_POINTERS *e) {
     auto *record = e->ExceptionRecord;
@@ -669,7 +899,86 @@ extern "C" int arm_handle_fault(EXCEPTION_POINTERS *e) {
 
 extern "C" void arm_report_crash(void) {
     if (!g_arm_active) return;
-    if (auto *t = (ArmThread *)TlsGetValue(g_thread_slot); t && t->depth) t->report("ARM code was active", t->jit->GetPC());
+    if (auto *t = (ArmThread *)FlsGetValue(g_thread_slot); t && t->depth) t->report("ARM code was active", *t->raw.pc);
+}
+
+// ---- Translating ahead -----------------------------------------------------------------------------
+// The blocks of the program that were needed are listed in data\\translated-<program id>.bin. The next start translates them on
+// spare processors, so that starting and joining a game do not wait for it.
+extern "C" char g_data_folder[MAX_PATH];
+static const size_t ENOUGH_BLOCKS = 20000, MOST_BLOCKS = 2000000;
+static std::vector<u64> g_ahead, g_ahead_sorted;
+static std::atomic<size_t> g_ahead_next, g_ahead_done;
+static char g_ahead_name[64];
+
+static DWORD WINAPI translate_ahead(void *) {
+    for (size_t i; (i = g_ahead_next++) < g_ahead.size();) {
+        while (!A64::TranslateAhead(g_ahead[i] + g_main_low)) Sleep(1);
+        if (++g_ahead_done == g_ahead.size()) LOG_INFO("arm: %zu blocks translated ahead, %llu MB", g_ahead.size(), (unsigned long long)(A64::g_translate_bytes.load() >> 20));
+    }
+    return 0;
+}
+
+static DWORD WINAPI list_needed_blocks(void *) {
+    size_t seen = 0, listed = g_ahead.size();
+    std::vector<u64> waiting;
+    for (;;) {
+        Sleep(3000);
+        auto fresh = A64::NeededBlocks(seen);
+        seen += fresh.size();
+        for (u64 block : fresh) {
+            u64 pc = block & 0x00FFFFFFFFFFFFFF;
+            if (pc >= g_main_low && pc < g_main_high && !std::binary_search(g_ahead_sorted.begin(), g_ahead_sorted.end(), block - g_main_low)) waiting.push_back(block - g_main_low);
+        }
+        if (waiting.empty() || listed + waiting.size() < ENOUGH_BLOCKS || listed + waiting.size() > MOST_BLOCKS) continue;
+        char path[MAX_PATH * 2];
+        if (!listed) {  // the first list of this version: those of older versions are of no use
+            WIN32_FIND_DATAA found;
+            snprintf(path, sizeof path, "%s\\translated-*.bin", g_data_folder);
+            HANDLE search = FindFirstFileA(path, &found);
+            for (BOOL more = search != INVALID_HANDLE_VALUE; more; more = FindNextFileA(search, &found)) {
+                snprintf(path, sizeof path, "%s\\%s", g_data_folder, found.cFileName);
+                DeleteFileA(path);
+            }
+            if (search != INVALID_HANDLE_VALUE) FindClose(search);
+        }
+        snprintf(path, sizeof path, "%s\\%s", g_data_folder, g_ahead_name);
+        if (FILE *file = fopen(path, "ab")) {
+            fwrite(waiting.data(), 8, waiting.size(), file);
+            fclose(file);
+            listed += waiting.size();
+        }
+        waiting.clear();
+    }
+}
+
+static void start_translating_ahead(const mach_header_64 *header) {
+    if (getenv("ROBLOX_NO_TRANSLATE_AHEAD")) return;
+    const u8 *command = (const u8 *)(header + 1), *id = nullptr;
+    for (u32 i = 0; i < header->ncmds; i++, command += ((const u32 *)command)[1]) if (((const u32 *)command)[0] == 0x1B) id = command + 8;  // LC_UUID
+    if (!id) return;
+    int n = snprintf(g_ahead_name, sizeof g_ahead_name, "translated-");
+    for (int i = 0; i < 16; i++) n += snprintf(g_ahead_name + n, sizeof g_ahead_name - n, "%02x", id[i]);
+    snprintf(g_ahead_name + n, sizeof g_ahead_name - n, ".bin");
+    char path[MAX_PATH * 2];
+    snprintf(path, sizeof path, "%s\\%s", g_data_folder, g_ahead_name);
+    if (FILE *file = fopen(path, "r+b")) {
+        _fseeki64(file, 0, SEEK_END);
+        long long size = _ftelli64(file);
+        rewind(file);
+        g_ahead.resize(std::min<size_t>(size / 8, MOST_BLOCKS));
+        g_ahead.resize(fread(g_ahead.data(), 8, g_ahead.size(), file));
+        if (size % 8) _chsize_s(_fileno(file), size / 8 * 8);  // was stopped while writing
+        fclose(file);
+        std::erase_if(g_ahead, [](u64 block) { u64 pc = block & 0x00FFFFFFFFFFFFFF; return pc % 4 || pc >= g_main_high - g_main_low; });
+    }
+    g_ahead_sorted = g_ahead;
+    std::sort(g_ahead_sorted.begin(), g_ahead_sorted.end());
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    int threads = std::clamp((int)system.dwNumberOfProcessors / 3, 1, 4);
+    if (!g_ahead.empty()) for (int i = 0; i < threads; i++) CloseHandle(CreateThread(nullptr, 0, translate_ahead, nullptr, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, list_needed_blocks, nullptr, 0, nullptr));
 }
 
 // ---- Start -----------------------------------------------------------------------------------------
@@ -698,7 +1007,10 @@ static void read_class(u64 object) {
 
 extern "C" void arm_start(void *main_image) {
     auto *image = (MacImage *)main_image;
-    g_thread_slot = TlsAlloc();
+    g_thread_slot = FlsAlloc(on_thread_end);
+    g_fast_slot = TlsAlloc();
+    g_stats = getenv("ROBLOX_ARM_STATS") != nullptr;
+    if (g_stats) CloseHandle(CreateThread(nullptr, 0, report_stats, nullptr, 0, nullptr));
     g_monitor = new ExclusiveMonitor(256);
     g_trace = getenv("ROBLOX_ARM_TRACE") != nullptr;
     MacImage *system = cache_image_by_path("/usr/lib/libSystem.B.dylib"), *objc = cache_image_by_path("/usr/lib/libobjc.A.dylib");
@@ -706,8 +1018,20 @@ extern "C" void arm_start(void *main_image) {
     auto in_system = [&](const char *name) { return find_symbol(system, name, 0, nullptr); };
     auto in_objc = [&](const char *name) { return find_symbol(objc, name, 0, nullptr); };
     MacImage *dyld_library = cache_image_by_path("/usr/lib/system/libdyld.dylib");  // holds the thread-variable getter
-    ArmThread::tlv_low = (u64)dyld_library->vm_lo;
-    ArmThread::tlv_high = (u64)dyld_library->vm_hi;
+    ArmThread::tlv_low = find_symbol(dyld_library, "__tlv_bootstrap", 0, nullptr);
+    ArmThread::tlv_high = ArmThread::tlv_low + 64;
+    MacImage *platform = cache_image_by_path("/usr/lib/system/libsystem_platform.dylib"), *threads = cache_image_by_path("/usr/lib/system/libsystem_pthread.dylib"), *kernel = cache_image_by_path("/usr/lib/system/libsystem_kernel.dylib");
+    static const struct { int library; const char *name; void (ArmThread::*handler)(const Special &); } quick[] = {
+        {1, "_pthread_getspecific", &ArmThread::do_getspecific}, {0, "__platform_memmove", &ArmThread::do_memmove}, {0, "__platform_memset", &ArmThread::do_memset},
+        {0, "__platform_bzero", &ArmThread::do_bzero}, {0, "__platform_memcmp", &ArmThread::do_memcmp}, {0, "__platform_strlen", &ArmThread::do_strlen},
+        {0, "__platform_strcmp", &ArmThread::do_strcmp}, {2, "_mach_absolute_time", &ArmThread::do_time},
+    };
+    for (auto &q : quick) {
+        u64 at = find_symbol(q.library == 0 ? platform : q.library == 1 ? threads : kernel, q.name, 0, nullptr);
+        char text[256];
+        if (g_stats) LOG_INFO("arm: %s is %s", q.name, describe_address(at, text, sizeof text));
+        if (at) g_special.set(at, new Special{q.handler, at, {}, 0, q.name});
+    }
     g_dlopen = in_system("_dlopen");
     g_dlsym = in_system("_dlsym");
     keep_types_private(image);
@@ -774,7 +1098,14 @@ extern "C" void arm_start(void *main_image) {
     add(in_objc("___objc_personality_v0"), {&ArmThread::do_in_arm, 1, {}, 0, "___gxx_personality_v0"});
 #define RECT "{CGRect={CGPoint=dd}{CGSize=dd}}"
 #define TIME "{CMTime=qiIq}"
+    // The rest of these graphics functions agree by luck: their stack arguments all fill 8 bytes.
+#define GL "/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGL.dylib"
     static const struct { const char *library, *name, *types; } structs[] = {
+        {GL, "_glBlitFramebuffer", "viiiiiiiiII"},
+        {GL, "_glBlitFramebufferEXT", "viiiiiiiiII"},
+        {GL, "_glTexSubImage3D", "vIiiiiiiiII^v"},
+        {GL, "_glCompressedTexSubImage3D", "vIiiiiiiiIi^v"},
+        {GL, "_glCompressedTexSubImage3DARB", "vIiiiiiiiIi^v"},
         {"/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", "_NSInsetRect", RECT RECT "dd"},
         {"/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", "_NSPointInRect", "B{CGPoint=dd}" RECT},
         {"/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", "_NSRectFill", "v" RECT},
@@ -821,5 +1152,6 @@ extern "C" void arm_start(void *main_image) {
         }
         command += segment->cmdsize;
     }
+    start_translating_ahead((mach_header_64 *)image->header);
     LOG_INFO("arm: ready, %d classes and categories read, %d functions not found", classes, missing);
 }

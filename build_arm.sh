@@ -13,5 +13,5 @@ done
 [ -z "$todo" ] || echo $todo | xargs -n 2 -P 8 sh -c 'case $0 in *.cpp) g++ $XF -c $0 -o $1;; *) gcc $CF -c $0 -o $1;; esac'
 { echo "LIBRARY opengl32.dll"; echo "EXPORTS"; nm $objects | sed -n 's/.* U \(__imp_\)\{0,1\}\(w\{0,1\}gl[A-Z][A-Za-z0-9]*\)$/\2/p' | sort -u; } > $o/opengl32.def
 dlltool -d $o/opengl32.def --output-delaylib $o/libgl.a
-g++ -static -o $o/RobloxArm.exe $objects $o/libgl.a "$2/src/dynarmic/libdynarmic.a" "$2/externals/mcl/src/libmcl.a" "$2/externals/fmt/libfmt.a" "$2/externals/zydis/libZydis.a" "$2/externals/zydis/zycore/libZycore.a" -ldelayimp $libraries
-echo "built $o/RobloxArm.exe"
+g++ -static -o "$o/${PROGRAM:-RobloxArm.exe}" $objects $o/libgl.a "$2/src/dynarmic/libdynarmic.a" "$2/externals/mcl/src/libmcl.a" "$2/externals/fmt/libfmt.a" "$2/externals/zydis/libZydis.a" "$2/externals/zydis/zycore/libZycore.a" -ldelayimp $libraries
+echo "built $o/${PROGRAM:-RobloxArm.exe}"

@@ -23,6 +23,13 @@ static int constructed; __attribute__((constructor)) static void before_main(voi
 static _Thread_local int tl = 5; static _Thread_local char tl_big[300];
 static int cmp(const void *a, const void *b) { return *(int *)a - *(int *)b; }
 static long counter; static void *worker(void *p) { tl += (int)(long)p; for (int i = 0; i < 50000; i++) __atomic_fetch_add(&counter, 1, 5); return (void *)(long)tl; }
+static int lock_word; static long locked_count; static void *lock_worker(void *p) {
+    for (int i = 0; i < 20000; i++) {
+        while (__atomic_exchange_n(&lock_word, 1, 2)) { if (p) __asm__ volatile("wfe"); else __asm__ volatile("yield"); }
+        locked_count++; __atomic_store_n(&lock_word, 0, 3); __asm__ volatile("sev");
+    }
+    return 0;
+}
 static int via_list(char *b, size_t n, const char *f, ...) { va_list l; __builtin_va_start(l, f); int r = vsnprintf(b, n, f, l); __builtin_va_end(l); return r; }
 static int jump[48]; static void __attribute__((noinline)) leap(int v) { longjmp(jump, v); }
 void *imp_implementationWithBlock(id); BOOL_ class_addMethod(Class, SEL, void *, const char *); Class objc_getClass(const char *);
@@ -74,5 +81,7 @@ int main(int argc, char **argv) {
     id inv = [NSInvocation invocationWithMethodSignature:[sh methodSignatureForSelector:@selector(grown:by:flag:count:)]]; double by = 5; BOOL_ fl = -1; int cnt = 77; [inv setTarget:sh]; [inv setSelector:@selector(grown:by:flag:count:)];
     [inv setArgument:&q atIndex:2]; [inv setArgument:&by atIndex:3]; [inv setArgument:&fl atIndex:4]; [inv setArgument:&cnt atIndex:5]; [inv invoke]; CGRect g; [inv getReturnValue:&g];
     check("rectangle method called by Apple", g.o.x == -4 && g.o.y == -3 && g.s.w == 40 && g.s.h == 50 && sh->n == 76 && sh->r.s.h == 50);
+    { void *w[8]; for (long i = 0; i < 8; i++) pthread_create(&w[i], 0, lock_worker, (void *)(i & 1)); for (int i = 0; i < 8; i++) pthread_join(w[i], 0);
+      long sum = 40; __asm__ volatile("wfe\n yield\n sevl\n add %0, %0, #2" : "+r"(sum)); check("threads waiting for a lock (wfe, yield, sev)", locked_count == 160000 && sum == 42); }
     [pool release]; printf("%d of %d checks passed\n", total - bad, total); exit(bad ? 1 : 0);
 }
