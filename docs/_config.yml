@@ -1,0 +1,9 @@
+title: Eclipse-Translation
+description: Runs ARM64 Mac programs on x86-64 Windows
+remote_theme: just-the-docs/just-the-docs@v0.10.1
+plugins:
+  - jekyll-remote-theme
+  - jekyll-relative-links
+color_scheme: dark
+aux_links:
+  GitHub: https://github.com/rexzcode/Eclipse-Translation

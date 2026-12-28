@@ -1,0 +1,185 @@
+diff --git a/src/graphics/game_window.c b/src/graphics/game_window.c
+index 4a0342b..cf1837c 100644
+--- a/src/graphics/game_window.c
++++ b/src/graphics/game_window.c
+@@ -144,7 +144,7 @@ static uint64_t read_modifier_keys(void) {
+     return modifiers;
+ }
+ 
+-static int mac_key_from_windows(int windows_key) {
++int mac_key_from_windows(int windows_key) {
+     static const uint8_t letters[26] = {0,  11, 8,  2,  14, 3, 5,  4,  34, 38, 40, 37, 46,
+                                         45, 31, 35, 12, 15, 1, 17, 32, 9,  13, 7,  16, 6};
+     static const uint8_t digits[10] = {29, 18, 19, 20, 21, 23, 22, 26, 28, 25};
+diff --git a/src/graphics/sharp_pictures.c b/src/graphics/sharp_pictures.c
+index afd5d65..9730349 100644
+--- a/src/graphics/sharp_pictures.c
++++ b/src/graphics/sharp_pictures.c
+@@ -3,7 +3,6 @@
+ #include "functions.h"
+ #include "kernel.h"
+ #include <wincodec.h>
+-WINOLEAPI CoIncrementMTAUsage(void **cookie);
+ #include <GL/gl.h>
+ #include <GL/glext.h>
+ #define SIGNATURE_SIZE 16
+@@ -196,7 +195,7 @@ static DWORD WINAPI load_pictures_thread(LPVOID context) {
+     (void)context;
+     {
+         static void *com_cookie;
+-        CoIncrementMTAUsage(&com_cookie);
++        CoIncrementMTAUsage((void *)&com_cookie);
+     }
+     CoInitializeEx(NULL, COINIT_MULTITHREADED);
+     if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
+diff --git a/src/include/common.h b/src/include/common.h
+index 27765da..a683ab2 100644
+--- a/src/include/common.h
++++ b/src/include/common.h
+@@ -9,6 +9,14 @@
+ 
+ #define MAC __attribute__((sysv_abi))
+ 
++extern int g_arm_active;
++struct MacImage;
++int arm_relabel(void *data, uint64_t size);
++void arm_add_code(uint64_t address, uint64_t size);
++void arm_start(void *image);
++int arm_handle_fault(EXCEPTION_POINTERS *exception);
++void arm_report_crash(void);
++
+ typedef MAC uint64_t (*MacFunction0)(void);
+ typedef MAC uint64_t (*MacFunction1)(uint64_t);
+ typedef MAC uint64_t (*MacFunction2)(uint64_t, uint64_t);
+diff --git a/src/kernel/bsd_calls.c b/src/kernel/bsd_calls.c
+index 6eb38bc..7056bc7 100644
+--- a/src/kernel/bsd_calls.c
++++ b/src/kernel/bsd_calls.c
+@@ -308,8 +308,13 @@ static int64_t mac_read(int fd, void *buffer, uint64_t length, int64_t offset) {
+             }
+             return bytes_read;
+         }
+-        case FD_FILE:
+-            return fd_read_host(fd, buffer, length, offset);
++        case FD_FILE: {
++            int received = fd_read_host(fd, buffer, length, offset);
++            if (received > 0 && offset <= 0) {
++                arm_relabel(buffer, (uint64_t)received);
++            }
++            return received;
++        }
+         case FD_DIR:
+             return -MAC_EISDIR;
+         case FD_SOCKET:
+@@ -1483,7 +1488,11 @@ int64_t handle_bsd_syscall(int number, SyscallArgs *args) {
+                     }
+                     done += (uint64_t)received;
+                 }
+-                if (protection & MAC_PROT_EXEC) {
++                int is_arm = !offset && arm_relabel((void *)value, done);
++                if ((protection & MAC_PROT_EXEC) && is_arm) {
++                    arm_add_code(value, length_value);
++                    protection &= ~MAC_PROT_EXEC;
++                } else if (protection & MAC_PROT_EXEC) {
+                     patch_kernel_calls((uint8_t *)value, done, entry->mac_path);
+                 }
+                 if ((protection & 7) != 3) {
+diff --git a/src/kernel/syscalls.c b/src/kernel/syscalls.c
+index 65c545c..48209a0 100644
+--- a/src/kernel/syscalls.c
++++ b/src/kernel/syscalls.c
+@@ -239,6 +239,9 @@ static LONG CALLBACK handle_exception(EXCEPTION_POINTERS *exception) {
+         }
+             return EXCEPTION_CONTINUE_EXECUTION;
+         case EXCEPTION_ACCESS_VIOLATION: {
++            if (arm_handle_fault(exception)) {
++                return EXCEPTION_CONTINUE_EXECUTION;
++            }
+             if (load_cache_piece(record->ExceptionInformation[1])) {
+                 clear_high_zmm(registers);
+                 return EXCEPTION_CONTINUE_EXECUTION;
+@@ -291,6 +294,7 @@ static LONG CALLBACK handle_exception(EXCEPTION_POINTERS *exception) {
+                      (unsigned long long)record->ExceptionInformation[1]);
+         }
+         report_crash(why, registers);
++        arm_report_crash();
+         if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+             vm_describe(record->ExceptionInformation[1]);
+         }
+@@ -328,6 +332,7 @@ static LONG CALLBACK handle_exception(EXCEPTION_POINTERS *exception) {
+                       (unsigned long long)(rip - (uint64_t)own_module),
+                       record->ExceptionInformation[0] ? "writing" : "reading",
+                       (unsigned long long)record->ExceptionInformation[1], g_last_call);
++            arm_report_crash();
+         }
+     }
+     return EXCEPTION_CONTINUE_SEARCH;
+diff --git a/src/loader/commpage.c b/src/loader/commpage.c
+index bcd496c..a4a99e6 100644
+--- a/src/loader/commpage.c
++++ b/src/loader/commpage.c
+@@ -76,7 +76,7 @@ void map_commpage(const char *template_path) {
+                 "this PC's processor is too old: Intel 4th generation (2013) or AMD Ryzen, or newer, is needed");
+         }
+     }
+-    commpage[0x22] = ncpu;
++    commpage[0x12] = commpage[0x22] = ncpu;
+     commpage[0x34] = commpage[0x35] = commpage[0x36] = ncpu;
+     *(uint64_t *)(commpage + 0x38) = memory_status.ullTotalPhys;
+ 
+diff --git a/src/loader/macho_loader.c b/src/loader/macho_loader.c
+index 201490a..47fa872 100644
+--- a/src/loader/macho_loader.c
++++ b/src/loader/macho_loader.c
+@@ -293,7 +293,7 @@ MacImage *load_macho(const char *mac_path, const char *host, int is_main) {
+         file_data = NULL;
+         for (uint32_t i = 0; i < count; i++) {
+             uint32_t *words = (uint32_t *)(file + 8 + i * 20);
+-            if (__builtin_bswap32(words[0]) == GUEST_CPU) {
++            if (__builtin_bswap32(words[0]) == GUEST_CPU || __builtin_bswap32(words[0]) == 0x0100000C) {
+                 file_data = file + __builtin_bswap32(words[2]);
+                 molen = __builtin_bswap32(words[3]);
+             }
+@@ -303,6 +303,10 @@ MacImage *load_macho(const char *mac_path, const char *host, int is_main) {
+         }
+     }
+     mach_header_64 *mach_header = (mach_header_64 *)file_data;
++    if (is_main && mach_header->magic == MH_MAGIC_64 && mach_header->cputype == 0x0100000C) {
++        g_arm_active = 1;
++    }
++    arm_relabel(file_data, molen);
+     if (mach_header->magic != MH_MAGIC_64 || mach_header->cputype != GUEST_CPU) {
+         stop_with_error("%s is not an x86_64 Mach-O", mac_path);
+     }
+diff --git a/src/loader/start_dyld.c b/src/loader/start_dyld.c
+index 5fe06f3..5a032e4 100644
+--- a/src/loader/start_dyld.c
++++ b/src/loader/start_dyld.c
+@@ -124,11 +124,16 @@ _Noreturn void start_dyld(MacImage *mainimg, int argc, char **argv) {
+     *w++ = 0;
+     g_mac_exe_path = mainimg->path;
+ 
++    if (g_arm_active) {
++        arm_start(mainimg);
++    }
+     mach_header_64 *mach_header = (mach_header_64 *)mainimg->header;
+     uint8_t *command_bytes = (uint8_t *)(mach_header + 1);
+     for (uint32_t i = 0; i < mach_header->ncmds; i++) {
+         segment_command_64 *segment_value = (segment_command_64 *)command_bytes;
+-        if (segment_value->cmd == LC_SEGMENT_64 && segment_value->vmsize && (segment_value->initprot & 4)) {
++        if (segment_value->cmd == LC_SEGMENT_64 && segment_value->vmsize && (segment_value->initprot & 4) && g_arm_active) {
++            arm_add_code(segment_value->vmaddr + mainimg->offset, segment_value->vmsize);
++        } else if (segment_value->cmd == LC_SEGMENT_64 && segment_value->vmsize && (segment_value->initprot & 4)) {
+             section_64 *section = (section_64 *)(segment_value + 1);
+             for (uint32_t k = 0; k < segment_value->nsects; k++) {
+                 if (section[k].flags & 0x80000400u) {
+@@ -138,7 +143,8 @@ _Noreturn void start_dyld(MacImage *mainimg, int argc, char **argv) {
+             }
+         }
+         if (segment_value->cmd == LC_SEGMENT_64 && segment_value->initprot) {
+-            vm_protect(segment_value->vmaddr + mainimg->offset, segment_value->vmsize, (int)segment_value->initprot);
++            vm_protect(segment_value->vmaddr + mainimg->offset, segment_value->vmsize,
++                       (int)segment_value->initprot & (g_arm_active ? 3 : 7));
+         }
+         command_bytes += segment_value->cmdsize;
+     }

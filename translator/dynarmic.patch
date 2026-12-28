@@ -1,0 +1,355 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index b234cd2..b159306 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -216,6 +216,7 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
+         frontend/A64/translate/impl/floating_point_data_processing_two_register.cpp
+         frontend/A64/translate/impl/impl.cpp
+         frontend/A64/translate/impl/impl.h
++        frontend/A64/translate/impl/load_store_atomic.cpp
+         frontend/A64/translate/impl/load_store_exclusive.cpp
+         frontend/A64/translate/impl/load_store_load_literal.cpp
+         frontend/A64/translate/impl/load_store_multiple_structures.cpp
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index cec7813..d44c4ce 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -517,6 +517,132 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
+     code.lfence();
+ }
+ 
++static Xbyak::Reg Sized(Xbyak::Reg64 r, u8 size) {
++    switch (size) {
++    case 0:
++        return r.cvt8();
++    case 1:
++        return r.cvt16();
++    case 2:
++        return r.cvt32();
++    default:
++        return r;
++    }
++}
++
++static void Extend(BlockOfCode& code, Xbyak::Reg64 to, Xbyak::Reg64 from, u8 size, bool is_signed) {
++    if (size >= 2) {
++        code.mov(Sized(to, size), Sized(from, size));
++    } else if (is_signed) {
++        code.movsx(to.cvt32(), Sized(from, size));
++    } else {
++        code.movzx(to.cvt32(), Sized(from, size));
++    }
++}
++
++void A64EmitX64::EmitA64AtomicRmw(A64EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const u8 op = args[2].GetImmediateU8(), size = args[3].GetImmediateU8();
++    if (op == 0 || op == 8) {
++        const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[0]);
++        const Xbyak::Reg64 value = ctx.reg_alloc.UseScratchGpr(args[1]);
++        if (op == 0) {
++            code.lock();
++            code.xadd(code.ptr[vaddr], Sized(value, size));
++        } else {
++            code.xchg(Sized(value, size), code.ptr[vaddr]);
++        }
++        Extend(code, value, value, size, false);
++        ctx.reg_alloc.DefineValue(inst, value);
++        return;
++    }
++    const Xbyak::Reg64 old = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
++    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[0]);
++    const Xbyak::Reg64 value = ctx.reg_alloc.UseScratchGpr(args[1]);
++    const Xbyak::Reg64 next = ctx.reg_alloc.ScratchGpr();
++    const bool is_signed = op == 4 || op == 5;
++    const Xbyak::Reg wide_next = Sized(next, size < 2 ? 2 : size), wide_value = Sized(value, size < 2 ? 2 : size);
++    if (op == 1) {
++        code.not_(value);
++    }
++    Extend(code, value, value, size, is_signed);
++    if (size < 2) {
++        code.movzx(old.cvt32(), size == 0 ? code.byte[vaddr] : code.word[vaddr]);
++    } else {
++        code.mov(Sized(old, size), code.ptr[vaddr]);
++    }
++    Xbyak::Label again;
++    code.L(again);
++    Extend(code, next, old, size, is_signed);
++    switch (op) {
++    case 1:
++        code.and_(wide_next, wide_value);
++        break;
++    case 2:
++        code.xor_(wide_next, wide_value);
++        break;
++    case 3:
++        code.or_(wide_next, wide_value);
++        break;
++    default:
++        code.cmp(wide_next, wide_value);
++        if (op == 4) {
++            code.cmovl(wide_next.cvt64(), wide_value.cvt64());
++        } else if (op == 5) {
++            code.cmovg(wide_next.cvt64(), wide_value.cvt64());
++        } else if (op == 6) {
++            code.cmovb(wide_next.cvt64(), wide_value.cvt64());
++        } else {
++            code.cmova(wide_next.cvt64(), wide_value.cvt64());
++        }
++    }
++    code.lock();
++    code.cmpxchg(code.ptr[vaddr], Sized(next, size));
++    code.jnz(again);
++    Extend(code, old, old, size, false);
++    ctx.reg_alloc.DefineValue(inst, old);
++}
++
++void A64EmitX64::EmitA64AtomicCas(A64EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const u8 size = args[3].GetImmediateU8();
++    ctx.reg_alloc.UseScratch(args[1], HostLoc::RAX);
++    const Xbyak::Reg64 old = code.rax;
++    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[0]);
++    const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[2]);
++    code.lock();
++    code.cmpxchg(code.ptr[vaddr], Sized(desired, size));
++    Extend(code, old, old, size, false);
++    ctx.reg_alloc.DefineValue(inst, old);
++}
++
++void A64EmitX64::EmitA64AtomicCasPair(A64EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
++    ctx.reg_alloc.ScratchGpr(HostLoc::RBX);
++    ctx.reg_alloc.ScratchGpr(HostLoc::RCX);
++    ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
++    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[0]);
++    const Xbyak::Xmm expected = ctx.reg_alloc.UseXmm(args[1]);
++    const Xbyak::Xmm desired = ctx.reg_alloc.UseXmm(args[2]);
++    const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
++    const Xbyak::Xmm high = ctx.reg_alloc.ScratchXmm();
++    code.movq(code.rax, expected);
++    code.movaps(high, expected);
++    code.punpckhqdq(high, high);
++    code.movq(code.rdx, high);
++    code.movq(code.rbx, desired);
++    code.movaps(high, desired);
++    code.punpckhqdq(high, high);
++    code.movq(code.rcx, high);
++    code.lock();
++    code.cmpxchg16b(code.xword[vaddr]);
++    code.movq(result, code.rax);
++    code.movq(high, code.rdx);
++    code.punpcklqdq(result, high);
++    ctx.reg_alloc.DefineValue(inst, result);
++}
++
+ void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext&, IR::Inst*) {
+     code.mfence();
+ }
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+index 3f5a70b..5a09061 100644
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+@@ -62,6 +62,18 @@ void IREmitter::DataSynchronizationBarrier() {
+     Inst(Opcode::A64DataSynchronizationBarrier);
+ }
+ 
++IR::U64 IREmitter::AtomicRmw(const IR::U64& vaddr, const IR::U64& value, u8 op, u8 size) {
++    return Inst<IR::U64>(Opcode::A64AtomicRmw, vaddr, value, Imm8(op), Imm8(size));
++}
++
++IR::U128 IREmitter::AtomicCasPair(const IR::U64& vaddr, const IR::U128& expected, const IR::U128& desired) {
++    return Inst<IR::U128>(Opcode::A64AtomicCasPair, vaddr, expected, desired);
++}
++
++IR::U64 IREmitter::AtomicCas(const IR::U64& vaddr, const IR::U64& expected, const IR::U64& desired, u8 size) {
++    return Inst<IR::U64>(Opcode::A64AtomicCas, vaddr, expected, desired, Imm8(size));
++}
++
+ void IREmitter::DataMemoryBarrier() {
+     Inst(Opcode::A64DataMemoryBarrier);
+ }
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.h b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+index 7fc8bea..41c01c6 100644
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.h
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+@@ -46,6 +46,9 @@ public:
+     void InstructionCacheOperationRaised(InstructionCacheOperation op, const IR::U64& value);
+     void DataSynchronizationBarrier();
+     void DataMemoryBarrier();
++    IR::U64 AtomicRmw(const IR::U64& vaddr, const IR::U64& value, u8 op, u8 size);
++    IR::U128 AtomicCasPair(const IR::U64& vaddr, const IR::U128& expected, const IR::U128& desired);
++    IR::U64 AtomicCas(const IR::U64& vaddr, const IR::U64& expected, const IR::U64& desired, u8 size);
+     void InstructionSynchronizationBarrier();
+     IR::U32 GetCNTFRQ();
+     IR::U64 GetCNTPCT();  // TODO: Ensure sub-basic-block cycle counts are updated before this.
+diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
+index 23f8b71..b9a3ee6 100644
+--- a/src/dynarmic/frontend/A64/decoder/a64.inc
++++ b/src/dynarmic/frontend/A64/decoder/a64.inc
+@@ -182,6 +182,11 @@ INST(STLLR,                  "STLLRB, STLLRH, STLLR",                     "zz001
+ INST(STLR,                   "STLRB, STLRH, STLR",                        "zz00100010011111111111nnnnnttttt")
+ INST(LDLAR,                  "LDLARB, LDLARH, LDLAR",                     "zz00100011011111011111nnnnnttttt")
+ INST(LDAR,                   "LDARB, LDARH, LDAR",                        "zz00100011011111111111nnnnnttttt")
++INST(AtomicCas,              "Compare and swap",                          "zz0010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(AtomicRmw,              "Atomic memory operation",                   "zz111000AR1sssssoooo00nnnnnttttt") // ARMv8.1
++INST(AtomicLdapr,            "LDAPR, LDAPRH, LDAPRB",                     "zz11100010111111110000nnnnnttttt") // ARMv8.3
++INST(LoadStoreOrdered,       "LDAPUR, STLUR and narrower forms",          "zz011001oo0iiiiiiiii00nnnnnttttt") // ARMv8.4
++INST(AtomicCasPair,          "CASP, CASPA, CASPAL, CASPL",                "0z0010000L1sssssp11111nnnnnttttt") // ARMv8.1
+ //INST(CASP,                   "CASP, CASPA, CASPAL, CASPL",                "0z0010000L1sssssp11111nnnnnttttt") // ARMv8.1
+ //INST(CASB,                   "CASB, CASAB, CASALB, CASLB",                "000010001L1sssssp11111nnnnnttttt") // ARMv8.1
+ //INST(CASH,                   "CASH, CASAH, CASALH, CASLH",                "010010001L1sssssp11111nnnnnttttt") // ARMv8.1
+diff --git a/src/dynarmic/frontend/A64/translate/impl/impl.h b/src/dynarmic/frontend/A64/translate/impl/impl.h
+index 86bc534..4136311 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/impl.h
++++ b/src/dynarmic/frontend/A64/translate/impl/impl.h
+@@ -247,6 +247,11 @@ struct TranslatorVisitor final {
+     bool LDLAR(Imm<2> size, Reg Rn, Reg Rt);
+     bool LDAR(Imm<2> size, Reg Rn, Reg Rt);
+     bool CASP(bool sz, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
++    bool AtomicCas(Imm<2> size, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
++    bool AtomicRmw(Imm<2> size, bool A, bool R, Reg Rs, Imm<4> op, Reg Rn, Reg Rt);
++    bool AtomicLdapr(Imm<2> size, Reg Rn, Reg Rt);
++    bool AtomicCasPair(bool sz, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
++    bool LoadStoreOrdered(Imm<2> size, Imm<2> opc, Imm<9> imm9, Reg Rn, Reg Rt);
+     bool CASB(bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
+     bool CASH(bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
+     bool CAS(bool sz, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
+diff --git a/src/dynarmic/frontend/A64/translate/impl/load_store_atomic.cpp b/src/dynarmic/frontend/A64/translate/impl/load_store_atomic.cpp
+new file mode 100644
+index 0000000..41d2b21
+--- /dev/null
++++ b/src/dynarmic/frontend/A64/translate/impl/load_store_atomic.cpp
+@@ -0,0 +1,83 @@
++// ARMv8.1 atomics (CAS, SWP, LDADD, ...) and LDAPR. Not part of upstream dynarmic.
++// Works only when guest addresses equal host addresses.
++#include "dynarmic/frontend/A64/translate/impl/impl.h"
++
++namespace Dynarmic::A64 {
++
++static IR::U64 Address(TranslatorVisitor& v, Reg Rn) {
++    return Rn == Reg::SP ? IR::U64{v.SP(64)} : IR::U64{v.X(64, Rn)};
++}
++
++static IR::U64 Read(TranslatorVisitor& v, Imm<2> size, Reg r) {
++    return size == 3 ? IR::U64{v.X(64, r)} : v.ir.ZeroExtendToLong(v.X(32, r));
++}
++
++static void Write(TranslatorVisitor& v, Imm<2> size, Reg r, const IR::U64& value) {
++    if (size == 3) {
++        v.X(64, r, value);
++    } else {
++        v.X(32, r, v.ir.LeastSignificantWord(value));
++    }
++}
++
++bool TranslatorVisitor::AtomicCas(Imm<2> size, bool, Reg Rs, bool, Reg Rn, Reg Rt) {
++    Write(*this, size, Rs, ir.AtomicCas(Address(*this, Rn), Read(*this, size, Rs), Read(*this, size, Rt), size.ZeroExtend<u8>()));
++    return true;
++}
++
++bool TranslatorVisitor::AtomicCasPair(bool sz, bool, Reg Rs, bool, Reg Rn, Reg Rt) {
++    if (RegNumber(Rs) % 2 || RegNumber(Rt) % 2) {
++        return UnallocatedEncoding();
++    }
++    const Reg Rs2 = static_cast<Reg>(RegNumber(Rs) + 1), Rt2 = static_cast<Reg>(RegNumber(Rt) + 1);
++    if (!sz) {
++        const IR::U64 old = ir.AtomicCas(Address(*this, Rn), ir.Pack2x32To1x64(X(32, Rs), X(32, Rs2)), ir.Pack2x32To1x64(X(32, Rt), X(32, Rt2)), 3);
++        X(32, Rs, ir.LeastSignificantWord(old));
++        X(32, Rs2, ir.MostSignificantWord(old).result);
++        return true;
++    }
++    const IR::U128 old = ir.AtomicCasPair(Address(*this, Rn), ir.Pack2x64To1x128(X(64, Rs), X(64, Rs2)), ir.Pack2x64To1x128(X(64, Rt), X(64, Rt2)));
++    X(64, Rs, IR::U64{ir.VectorGetElement(64, old, 0)});
++    X(64, Rs2, IR::U64{ir.VectorGetElement(64, old, 1)});
++    return true;
++}
++
++bool TranslatorVisitor::AtomicRmw(Imm<2> size, bool, bool, Reg Rs, Imm<4> op, Reg Rn, Reg Rt) {
++    if (op.ZeroExtend() > 8) {
++        return UnallocatedEncoding();
++    }
++    Write(*this, size, Rt, ir.AtomicRmw(Address(*this, Rn), Read(*this, size, Rs), op.ZeroExtend<u8>(), size.ZeroExtend<u8>()));
++    return true;
++}
++
++bool TranslatorVisitor::AtomicLdapr(Imm<2> size, Reg Rn, Reg Rt) {
++    const size_t bytes = size_t(1) << size.ZeroExtend<size_t>();
++    const size_t regsize = size == 3 ? 64 : 32;
++    const IR::UAny data = Mem(Address(*this, Rn), bytes, IR::AccType::ORDERED);
++    X(regsize, Rt, ZeroExtend(data, regsize));
++    return true;
++}
++
++// LDAPUR/STLUR (ARMv8.4): ordered loads and stores with a small signed offset.
++bool TranslatorVisitor::LoadStoreOrdered(Imm<2> size, Imm<2> opc, Imm<9> imm9, Reg Rn, Reg Rt) {
++    if ((size == 3 && opc.ZeroExtend() >= 2) || (size == 2 && opc == 3)) {
++        return UnallocatedEncoding();
++    }
++    const size_t bytes = size_t(1) << size.ZeroExtend<size_t>();
++    const IR::U64 address = ir.Add(Address(*this, Rn), ir.Imm64(imm9.SignExtend<u64>()));
++    if (opc == 0) {
++        Mem(address, bytes, IR::AccType::ORDERED, X(bytes * 8, Rt));
++        return true;
++    }
++    const IR::UAny data = Mem(address, bytes, IR::AccType::ORDERED);
++    if (opc == 1) {
++        const size_t regsize = size == 3 ? 64 : 32;
++        X(regsize, Rt, ZeroExtend(data, regsize));
++    } else {
++        const size_t regsize = opc == 2 ? 64 : 32;
++        X(regsize, Rt, SignExtend(data, regsize));
++    }
++    return true;
++}
++
++}  // namespace Dynarmic::A64
+diff --git a/src/dynarmic/frontend/A64/translate/impl/system.cpp b/src/dynarmic/frontend/A64/translate/impl/system.cpp
+index 9c35a8f..88d59d2 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/system.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/system.cpp
+@@ -14,6 +14,7 @@ enum class SystemRegisterEncoding : u32 {
+     CNTFRQ_EL0 = 0b11'1110'011'000'0000,
+     // Counter-timer Physical Count register
+     CNTPCT_EL0 = 0b11'1110'011'001'0000,
++    CNTVCT_EL0 = 0b11'1110'011'010'0000,
+     // Cache Type Register
+     CTR_EL0 = 0b11'0000'011'001'0000,
+     // Data Cache Zero ID register
+@@ -124,6 +125,7 @@ bool TranslatorVisitor::MRS(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, Imm<3
+     case SystemRegisterEncoding::CNTFRQ_EL0:
+         X(32, Rt, ir.GetCNTFRQ());
+         return true;
++    case SystemRegisterEncoding::CNTVCT_EL0:
+     case SystemRegisterEncoding::CNTPCT_EL0:
+         // HACK: Ensure that this is the first instruction in the block it's emitted in, so the cycle count is most up-to-date.
+         if (!ir.block.empty() && !options.wall_clock_cntpct) {
+diff --git a/src/dynarmic/ir/microinstruction.cpp b/src/dynarmic/ir/microinstruction.cpp
+index 50af036..2fd2975 100644
+--- a/src/dynarmic/ir/microinstruction.cpp
++++ b/src/dynarmic/ir/microinstruction.cpp
+@@ -543,6 +543,9 @@ bool Inst::IsSetCheckBitOperation() const {
+ 
+ bool Inst::MayHaveSideEffects() const {
+     return op == Opcode::PushRSB
++        || op == Opcode::A64AtomicRmw
++        || op == Opcode::A64AtomicCas
++        || op == Opcode::A64AtomicCasPair
+         || op == Opcode::CallHostFunction
+         || op == Opcode::A64DataCacheOperationRaised
+         || op == Opcode::A64InstructionCacheOperationRaised
+diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
+index dd060e0..9b6c807 100644
+--- a/src/dynarmic/ir/opcodes.inc
++++ b/src/dynarmic/ir/opcodes.inc
+@@ -736,6 +736,9 @@ A32OPC(ExclusiveWriteMemory32,                              U32,            U64,
+ A32OPC(ExclusiveWriteMemory64,                              U32,            U64,            U32,            U64,            AccType         )
+ 
+ // A64 Memory access
++A64OPC(AtomicRmw,                                           U64,            U64,            U64,            U8,             U8              )
++A64OPC(AtomicCasPair,                                       U128,           U64,            U128,           U128                            )
++A64OPC(AtomicCas,                                           U64,            U64,            U64,            U64,            U8              )
+ A64OPC(ClearExclusive,                                      Void,                                                                           )
+ A64OPC(ReadMemory8,                                         U8,             U64,            U64,            AccType                         )
+ A64OPC(ReadMemory16,                                        U16,            U64,            U64,            AccType                         )
